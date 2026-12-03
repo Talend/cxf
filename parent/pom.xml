@@ -68,7 +68,7 @@
         <cxf.osgi.symbolic.name>${project.groupId}.${project.artifactId}</cxf.osgi.symbolic.name>
         <cxf.osgi.dynamic.import />
         <cxf.osgi.asm.version>[9.5,10)</cxf.osgi.asm.version>
-        <cxf.osgi.spring.version>[6,7)</cxf.osgi.spring.version>
+        <cxf.osgi.spring.version>[6,8)</cxf.osgi.spring.version>
         <cxf.osgi.slf4j.version>[2,3)</cxf.osgi.slf4j.version>
         <cxf.osgi.jakarta.annotation.version>[2,4)</cxf.osgi.jakarta.annotation.version>
         <cxf.osgi.jakarta.bind.version>[4,5)</cxf.osgi.jakarta.bind.version>
@@ -121,7 +121,7 @@
         <cxf.glassfish.el.version>4.0.2</cxf.glassfish.el.version>
         <cxf.glassfish.json.version>2.0.1</cxf.glassfish.json.version>
         <cxf.guava.failureaccess.version>1.0.2</cxf.guava.failureaccess.version>
-        <cxf.guava.version>33.3.0-jre</cxf.guava.version>
+        <cxf.guava.version>33.8.0-jre</cxf.guava.version>
         <cxf.hamcrest.version>3.0</cxf.hamcrest.version>
         <cxf.hazelcast.version>5.7.0</cxf.hazelcast.version>
         <cxf.hibernate.em.version>6.6.49.Final</cxf.hibernate.em.version>
@@ -221,7 +221,7 @@
         <cxf.spring.ldap.version>3.2.16</cxf.spring.ldap.version>
         <cxf.spring.mock>spring-test</cxf.spring.mock>
         <cxf.spring.security.version>6.5.11</cxf.spring.security.version>
-        <cxf.spring.version>6.2.19</cxf.spring.version>
+        <cxf.spring.version>7.0.10</cxf.spring.version>
         <cxf.stax-ex.version>1.8.3</cxf.stax-ex.version>
         <cxf.swagger.ui.version>5.32.8</cxf.swagger.ui.version>
         <cxf.swagger.v3.version>2.2.52</cxf.swagger.v3.version>
