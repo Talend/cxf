@@ -61,16 +61,14 @@ import java.security.cert.Certificate;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
-import java.util.Queue;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.Flow.Subscriber;
@@ -78,6 +76,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import javax.net.ssl.SSLContext;
@@ -94,7 +93,6 @@ import org.apache.cxf.io.CacheAndWriteOutputStream;
 import org.apache.cxf.message.Message;
 import org.apache.cxf.message.MessageUtils;
 import org.apache.cxf.service.model.EndpointInfo;
-import org.apache.cxf.transport.http.policy.impl.ClientPolicyCalculator;
 import org.apache.cxf.transport.https.HttpsURLConnectionInfo;
 import org.apache.cxf.transport.https.SSLUtils;
 import org.apache.cxf.transports.http.configuration.HTTPClientPolicy;
@@ -111,16 +109,20 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
     volatile RefCount<HttpClient> clientRef;
     volatile URI sslURL;
     private final ReentrantLock initializationLock = new ReentrantLock();
-    private final Queue<RefCount<HttpClient>> deferredClientRefs = new ConcurrentLinkedQueue<>();
+    // clients this conduit has stopped using, released on close() as they could still be in use,
+    // only accessed under initializationLock
+    private final List<RefCount<HttpClient>> deferredClientRefs = new ArrayList<>();
 
     private static final class RefCount<T extends HttpClient> {
         private final AtomicLong count;
+        // Copies of the settings the client was built from, no TLS parameters if it was built for http
         private final TLSClientParameters clientParameters;
         private final HTTPClientPolicy policy;
         private final T client;
-        private final Runnable finalizer;
+        private final Consumer<RefCount<T>> finalizer;
 
-        RefCount(T client, HTTPClientPolicy policy, TLSClientParameters clientParameters, Runnable finalizer) {
+        RefCount(T client, HTTPClientPolicy policy, TLSClientParameters clientParameters,
+                 Consumer<RefCount<T>> finalizer) {
             this.client = client;
             this.policy = policy;
             this.clientParameters = clientParameters;
@@ -142,7 +144,7 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
 
         void release() {
             if (count.decrementAndGet() == 0) {
-                finalizer.run();
+                finalizer.accept(this);
 
                 if (client instanceof AutoCloseable) {
                     try {
@@ -186,12 +188,11 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
             return client;
         }
 
-        HTTPClientPolicy policy() {
-            return policy;
-        }
-
-        public TLSClientParameters clientParameters() {
-            return clientParameters;
+        /**
+         * Whether the client was built from settings equal to these ones
+         */
+        boolean matches(HTTPClientPolicy otherPolicy, TLSClientParameters otherClientParameters) {
+            return samePolicy(policy, otherPolicy) && Objects.equals(clientParameters, otherClientParameters);
         }
     }
 
@@ -199,15 +200,18 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
         private static final int MAX_SIZE = 100; // Keeping at most 100 clients
 
         private final List<RefCount<HttpClient>> clients = new ArrayList<>();
-        private final ClientPolicyCalculator cpc = new ClientPolicyCalculator();
         private final ReentrantLock lock = new ReentrantLock();
 
+        /**
+         * The policy and the client parameters must be copies that nothing else changes, as they
+         * stay the key of the cached client
+         */
         RefCount<HttpClient> computeIfAbsent(final boolean shareHttpClient, final HTTPClientPolicy policy,
                 final TLSClientParameters clientParameters, final Supplier<HttpClient> supplier) {
 
             // Do not share if it is not allowed for the conduit or cache capacity is exceeded
             if (!shareHttpClient || clients.size() >= MAX_SIZE) {
-                return new RefCount<HttpClient>(supplier.get(), policy, clientParameters, () -> { });
+                return new RefCount<HttpClient>(supplier.get(), policy, clientParameters, r -> { });
             }
 
             lock.lock();
@@ -217,7 +221,7 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
                         if (p.isClosed()) { // skip closed but not yet removed clients
                             continue;
                         }
-                        if (cpc.equals(p.policy(), policy) && p.clientParameters().equals(clientParameters)) {
+                        if (p.matches(policy, clientParameters)) {
                             return p.acquire();
                         }
                     } catch (final IllegalStateException ex) {
@@ -228,7 +232,7 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
 
                 final HttpClient client = supplier.get();
                 final RefCount<HttpClient> clientRef = new RefCount<HttpClient>(client, policy, clientParameters,
-                        () -> this.remove(policy, clientParameters));
+                        this::remove);
                 clients.add(clientRef);
 
                 return clientRef;
@@ -237,17 +241,10 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
             }
         }
 
-        void remove(final HTTPClientPolicy policy, final TLSClientParameters clientParameters) {
+        void remove(final RefCount<HttpClient> clientRef) {
             lock.lock();
             try {
-                final Iterator<RefCount<HttpClient>> iterator = clients.iterator();
-                while (iterator.hasNext()) {
-                    final RefCount<HttpClient> p = iterator.next();
-                    if (cpc.equals(p.policy(), policy) && p.clientParameters().equals(clientParameters)) {
-                        iterator.remove();
-                        break;
-                    }
-                }
+                clients.remove(clientRef);
             } finally {
                 lock.unlock();
             }
@@ -256,6 +253,90 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
 
     public HttpClientHTTPConduit(Bus b, EndpointInfo ei, EndpointReferenceType t) throws IOException {
         super(b, ei, t);
+    }
+
+    /**
+     * Compares only the settings a client is built from: the connection timeout, the proxy and the
+     * version. The other settings are applied to each request, so changing them keeps the client
+     */
+    private static boolean samePolicy(HTTPClientPolicy p1, HTTPClientPolicy p2) {
+        return p1.getConnectionTimeout() == p2.getConnectionTimeout()
+            && Objects.equals(p1.getProxyServer(), p2.getProxyServer())
+            && Objects.equals(p1.getProxyServerPort(), p2.getProxyServerPort())
+            && p1.getProxyServerType() == p2.getProxyServerType()
+            && Objects.equals(p1.getNonProxyHosts(), p2.getNonProxyHosts())
+            && Objects.equals(p1.getVersion(), p2.getVersion());
+    }
+
+    /**
+     * Copies the settings a client is built from, so that changes to the conduit's policy do not change
+     * the key of the cached client, or the proxies it uses. The connection timeout and the version are
+     * the ones in effect for the request, which the message can override
+     */
+    private static HTTPClientPolicy copyOf(HTTPClientPolicy policy, int connectionTimeout, String version) {
+        final HTTPClientPolicy copy = new HTTPClientPolicy();
+        copy.setConnectionTimeout(connectionTimeout);
+        if (policy.isSetProxyServer()) {
+            copy.setProxyServer(policy.getProxyServer());
+        }
+        if (policy.isSetProxyServerPort()) {
+            copy.setProxyServerPort(policy.getProxyServerPort());
+        }
+        if (policy.isSetProxyServerType()) {
+            copy.setProxyServerType(policy.getProxyServerType());
+        }
+        if (policy.isSetNonProxyHosts()) {
+            copy.setNonProxyHosts(policy.getNonProxyHosts());
+        }
+        if (version != null) {
+            copy.setVersion(version);
+        }
+        return copy;
+    }
+
+    private static TLSClientParameters copyOf(TLSClientParameters params) {
+        final TLSClientParameters copy = params.copy();
+        // the certificate constraints are left out: the client is not built from them, they are
+        // checked for each response, so changing them must not replace the client
+        copy.setCertConstraints(null);
+        return copy;
+    }
+
+    /**
+     * Stops using the client, without releasing it immediately since it could be in use,
+     * by moving it off to the deferred release list
+     */
+    private void resetClient(RefCount<HttpClient> ref) {
+        initializationLock.lock();
+        try {
+            // only once, if several requests reset the same client at the same time
+            if (ref != null && clientRef == ref) {
+                deferredClientRefs.add(ref);
+                clientRef = null;
+            }
+        } finally {
+            initializationLock.unlock();
+        }
+    }
+
+    /**
+     * Stops using the client if the HTTPS address or the settings it was built from have changed
+     */
+    private void resetClientIfChanged(Message message, URI uri, HTTPClientPolicy clientPolicy,
+                                      TLSClientParameters clientParameters) {
+        if (sslURL != null && isSslTargetDifferent(sslURL, uri)) {
+            sslURL = null;
+
+            // Reset the client in case of HTTPS URL change
+            if (MessageUtils.getContextualBoolean(message, HTTPS_RESET_HTTPCLIENT_CONDUIT, true)) {
+                resetClient(clientRef);
+            }
+        }
+        // Reset the client if the settings it was built from have changed since
+        final RefCount<HttpClient> ref = clientRef;
+        if (ref != null && !ref.matches(clientPolicy, clientParameters)) {
+            resetClient(ref);
+        }
     }
 
     private static Set<String> getRestrictedHeaders() {
@@ -289,12 +370,21 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
      * Close the conduit
      */
     public void close() {
-        if (clientRef != null) {
-            clientRef.release();
+        // release each reference only once, even if the conduit is closed concurrently, and take
+        // them all under the lock, so that a concurrent request does not take a deferred one back
+        final List<RefCount<HttpClient>> refs = new ArrayList<>();
+        initializationLock.lock();
+        try {
+            if (clientRef != null) {
+                refs.add(clientRef);
+            }
             clientRef = null;
+            refs.addAll(deferredClientRefs);
+            deferredClientRefs.clear();
+        } finally {
+            initializationLock.unlock();
         }
-        deferredClientRefs.forEach(RefCount::release);
-        deferredClientRefs.clear();
+        refs.forEach(RefCount::release);
         defaultAddress = null;
         super.close();
     }
@@ -374,22 +464,18 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
             return;
         }
 
-        if (sslURL != null && isSslTargetDifferent(sslURL, uri)) {
-            sslURL = null;
-
-            // Reset the client in case of HTTPS URL change
-            final boolean httpsResetHttpClient = MessageUtils.getContextualBoolean(message,
-                HTTPS_RESET_HTTPCLIENT_CONDUIT, true);
-            if (httpsResetHttpClient) {
-                final RefCount<HttpClient> ref = clientRef;
-                // Do not release client immediately since it could be in use, instead
-                // move it off to deferred release queue.
-                if (ref != null) {
-                    deferredClientRefs.add(ref);
-                    clientRef = null;
-                }
-            }
+        final int ctimeout = determineConnectionTimeout(message, csPolicy);
+        String verc = (String)message.getContextualProperty(FORCE_HTTP_VERSION);
+        if (verc == null) {
+            verc = csPolicy.getVersion();
         }
+        // the client keeps copies of the settings it is built from, so that it is not
+        // affected by later changes to the settings of this, or any other, conduit
+        final HTTPClientPolicy clientPolicy = copyOf(csPolicy, ctimeout, verc);
+        // a client for http is built without the TLS parameters, so it must not be used for https
+        final TLSClientParameters clientParametersCopy =
+            "https".equals(uri.getScheme()) ? copyOf(clientParameters) : null;
+        resetClientIfChanged(message, uri, clientPolicy, clientParametersCopy);
         // If the HTTP_REQUEST_METHOD is not set, the default is "POST".
         String httpRequestMethod =
             (String)message.get(Message.HTTP_REQUEST_METHOD);
@@ -400,8 +486,7 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
 
         RefCount<HttpClient> cl = clientRef;
         if (cl == null) {
-            int ctimeout = determineConnectionTimeout(message, csPolicy);
-            ProxySelector ps = new ProxyFactoryProxySelector(proxyFactory, csPolicy);
+            ProxySelector ps = new ProxyFactoryProxySelector(proxyFactory, clientPolicy);
 
             HttpClient.Builder cb = HttpClient.newBuilder()
                 .proxy(ps)
@@ -444,10 +529,6 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
                     throw new IOException(e);
                 }
             }
-            String verc = (String)message.getContextualProperty(FORCE_HTTP_VERSION);
-            if (verc == null) {
-                verc = csPolicy.getVersion();
-            }
             if ("1.1".equals(HTTP_VERSION) || "1.1".equals(verc)) {
                 cb.version(Version.HTTP_1_1);
             }
@@ -459,7 +540,18 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
                 if (cl == null) {
                     final boolean shareHttpClient = MessageUtils.getContextualBoolean(message,
                         SHARE_HTTPCLIENT_CONDUIT, true);
-                    cl = CLIENTS_CACHE.computeIfAbsent(shareHttpClient, csPolicy, clientParameters, () -> cb.build());
+                    cl = CLIENTS_CACHE.computeIfAbsent(shareHttpClient, clientPolicy, clientParametersCopy,
+                        () -> cb.build());
+                    // the cache may hand back a shared client this conduit has stopped using, when it
+                    // switches back to its settings or its HTTPS address changes. Keep a single reference
+                    if (deferredClientRefs.remove(cl)) {
+                        cl.release();
+                        // the conduit held the deferred reference and has just acquired another one,
+                        // so the release should never close the client
+                        if (cl.isClosed()) {
+                            throw new IllegalStateException("The client has been closed already");
+                        }
+                    }
 
                     if (!"https".equals(uri.getScheme())
                         && !KNOWN_HTTP_VERBS_WITH_NO_CONTENT.contains(httpRequestMethod)
@@ -639,12 +731,12 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
     /**
      * The {@link BodyPublisher} that wraps around the output stream.
      */
-    private static final class HttpClientBodyPublisher implements CloseableBodyPublisher {
+    static final class HttpClientBodyPublisher implements CloseableBodyPublisher {
         private Supplier<InputStream> pin;
         private HttpClientWrappedOutputStream stream;
         private long contentLen;
 
-        private HttpClientBodyPublisher(HttpClientWrappedOutputStream s, Supplier<InputStream> pin) {
+        HttpClientBodyPublisher(HttpClientWrappedOutputStream s, Supplier<InputStream> pin) {
             this.stream = s;
             this.pin = pin;
         }
@@ -668,13 +760,17 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
                     if (stream != null) {
                         contentLen = stream.contentLen;
                     }
-                    BodyPublishers.ofInputStream(pin).subscribe(subscriber);
                     stream = null;
-                    pin = null;
-                    return;
                 }
             }
-            BodyPublishers.noBody().subscribe(subscriber);
+            // See https://issues.apache.org/jira/browse/CXF-9267
+            if (pin != null) {
+                BodyPublishers.ofInputStream(pin).subscribe(subscriber);
+                pin = null;
+            } else {
+                // Avoiding java.io.IOException: Pipe closed if pin already subscribed
+                BodyPublishers.noBody().subscribe(subscriber);
+            }
         }
 
         @Override
@@ -691,69 +787,70 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
      * so the content length becomes known (sized). It is used when the chunked transfer is not allowed
      * but the content length is not specified up-front.
      */
-    private static final class HttpClientSizedBodyPublisher implements CloseableBodyPublisher {
-        private HTTPClientPolicy csPolicy;
-        private Supplier<ByteArrayInputStream> pin;
+    static final class HttpClientSizedBodyPublisher implements CloseableBodyPublisher {
+        private final HTTPClientPolicy csPolicy;
+        // Kept when the stream is closed: the caller of an asynchronous request closes the stream
+        // without waiting, possibly before the HttpClient has read the content length and the body
+        private final CloseableByteArrayOutputStream body;
         private HttpClientWrappedOutputStream stream;
-        private long contentLen;
 
-        private HttpClientSizedBodyPublisher(HttpClientWrappedOutputStream s, HTTPClientPolicy cs,
-                Supplier<ByteArrayInputStream> pin) {
+        HttpClientSizedBodyPublisher(HttpClientWrappedOutputStream s, HTTPClientPolicy cs,
+                CloseableByteArrayOutputStream body) {
             this.stream = s;
             this.csPolicy = cs;
-            this.pin = pin;
+            this.body = body;
         }
 
         public synchronized void close() {
-            if (stream != null) {
-                contentLen = stream.contentLen;
-                stream = null;
-            }
+            stream = null;
         }
 
         @Override
         public synchronized void subscribe(Subscriber<? super ByteBuffer> subscriber) {
+            // The stream is only kept to signal that the connection is complete, which
+            // getHttpsURLConnectionInfo() waits for. It is null when the caller of an
+            // asynchronous request already closed it, so connectionComplete is not set then
             if (stream != null) {
                 stream.connectionComplete = true;
-                if (stream.pout != null) {
-                    synchronized (stream.pout) {
-                        stream.pout.notifyAll();
-                    }
-
-                    BodyPublishers.ofInputStream(pin).subscribe(subscriber);
-                    stream = null;
-                    pin = null;
-                    return;
-                }
             }
-            BodyPublishers.noBody().subscribe(subscriber);
+            BodyPublishers.ofInputStream(body::getInputStream).subscribe(subscriber);
         }
 
         @Override
         public long contentLength() {
-            if (stream != null && stream.pout != null) {
-                final CloseableByteArrayOutputStream baos = (CloseableByteArrayOutputStream) stream.pout;
-
-                try {
-                    synchronized (baos) {
-                        if (!baos.closed) {
-                            baos.wait(csPolicy.getConnectionTimeout());
-                        }
-                    }
-                    contentLen = (int) baos.size();
-                } catch (InterruptedException e) {
-                    //ignore
+            // The HttpClient is connected by now, so a trust decision can go ahead and write the body
+            synchronized (this) {
+                if (stream != null) {
+                    stream.connectionComplete = true;
                 }
             }
-
-            return contentLen;
+            // The request is sent on the first write, so wait until the whole body is written
+            long timeout = csPolicy.getConnectionTimeout();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
+            synchronized (body) {
+                while (!body.closed) {
+                    long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                    if (timeout > 0 && remaining <= 0) {
+                        // Fail the request rather than send it with the length of a partial body
+                        throw new IllegalStateException("The request body was not written within "
+                            + timeout + " ms");
+                    }
+                    try {
+                        body.wait(timeout > 0 ? remaining : 0);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("Interrupted while waiting for the request body", e);
+                    }
+                }
+                return body.size();
+            }
         }
     }
 
     /**
      * The {@link ByteArrayOutputStream} implementation that tracks the closeability state.
      */
-    private static final class CloseableByteArrayOutputStream extends ByteArrayOutputStream {
+    static final class CloseableByteArrayOutputStream extends ByteArrayOutputStream {
         private boolean closed;
 
         /**
@@ -1003,7 +1100,7 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
             if (csPolicy.isAllowChunking() || contentLen >= 0) {
                 final PipedInputStream pin = new PipedInputStream(csPolicy.getChunkLength() <= 0
                         ? 4096 : csPolicy.getChunkLength());
-                this.publisher = new HttpClientBodyPublisher(this, () -> pin);
+                this.publisher = new HttpClientBodyPublisher(this, contentLen != 0 ? () -> pin : null);
                 if (contentLen != 0) {
                     pout = new HttpClientPipedOutputStream(this, pin, csPolicy, publisher);
                 }
@@ -1012,7 +1109,7 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
                 // buffer the request body stream until it is fully flushed by the client and only
                 // than send the request.
                 final CloseableByteArrayOutputStream baos = new CloseableByteArrayOutputStream();
-                this.publisher = new HttpClientSizedBodyPublisher(this, csPolicy, baos::getInputStream);
+                this.publisher = new HttpClientSizedBodyPublisher(this, csPolicy, baos);
                 pout = baos;
             }
 
@@ -1060,15 +1157,21 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
                 future = cl.sendAsync(request, handler);
             }
             future.exceptionally(ex -> {
-                if (pout != null) {
-                    synchronized (pout) {
-                        pout.notifyAll();
+                // Only release a writer waiting for the connection or blocked on the body. The
+                // caller still closes the stream, and the failure is reported from there, by the
+                // response handling getting it from the future. Closing the whole stream here
+                // would send a request without a body again, and recording the failure on the
+                // message would keep the caller's close() from reporting it.
+                final OutputStream out = pout;
+                if (out != null) {
+                    synchronized (out) {
+                        out.notifyAll();
                     }
-                }
-                try {
-                    close();
-                } catch (IOException e) {
-                    ex.addSuppressed(e);
+                    try {
+                        out.close();
+                    } catch (IOException e) {
+                        ex.addSuppressed(e);
+                    }
                 }
                 return null;
             });
@@ -1265,6 +1368,17 @@ public class HttpClientHTTPConduit extends URLConnectionHTTPConduit {
             HttpClient cl = outMessage.get(HttpClient.class);
 
             while (!connectionComplete || !cl.sslContext().getClientSessionContext().getIds().hasMoreElements()) {
+                if (future.isCompletedExceptionally()) {
+                    // The request failed before the connection was complete, so it never will be
+                    try {
+                        future.get();
+                    } catch (InterruptedException | ExecutionException e) {
+                        if (e.getCause() instanceof IOException) {
+                            throw new Fault("Could not send Message.", LOG, (IOException)e.getCause());
+                        }
+                        throw new IOException("Could not send Message.", e.getCause());
+                    }
+                }
                 Thread.yield();
             }
             byte[] key = cl.sslContext().getClientSessionContext().getIds().nextElement();

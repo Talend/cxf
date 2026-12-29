@@ -36,6 +36,23 @@ final class AttachmentDeserializerUtil {
 
     private AttachmentDeserializerUtil() {
     }
+
+    /**
+     * Reject boundaries that are longer than permitted (RFC 2046 limits a boundary to 70
+     * characters). The boundary scan cost is proportional to the boundary length, so an
+     * overly long attacker-supplied boundary can be used to burn CPU.
+     *
+     * @param boundary the boundary, including the leading "--"
+     * @param maxBoundaryLength the maximum boundary length, excluding the leading "--"
+     * @throws IOException if the boundary is empty or too long
+     */
+    static void checkBoundaryLength(byte[] boundary, int maxBoundaryLength) throws IOException {
+        // +2 for the leading "--"
+        if (boundary == null || boundary.length <= 2
+            || boundary.length > maxBoundaryLength + 2) {
+            throw new IOException("Invalid MIME boundary length");
+        }
+    }
     
     /**
      * Move the read pointer to the begining of the first part read till the end
@@ -85,6 +102,7 @@ final class AttachmentDeserializerUtil {
         StringBuilder buffer = new StringBuilder(128);
         StringBuilder b = new StringBuilder(128);
         Map<String, List<String>> heads = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        int totalHeadersCollected = 0;
 
         // loop until we hit the end or a null line
         while (readLine(in, b, maxHeaderLength)) {
@@ -95,11 +113,22 @@ final class AttachmentDeserializerUtil {
                     // preserve the line break and append the continuation
                     buffer.append("\r\n");
                     buffer.append(b);
+
+                    if (buffer.length() > maxHeaderLength) {
+                        LOG.fine("The attachment header size has exceeded the configured parameter: "
+                            + maxHeaderLength);
+                        throw new HeaderSizeExceededException();
+                    }
                 }
             } else {
                 // if we have a line pending in the buffer, flush it
                 if (buffer.length() > 0) {
-                    addHeaderLine(heads, buffer, maxHeadersCount);
+                    if (addHeaderLine(heads, buffer, maxHeadersCount, maxHeaderLength)) {
+                        totalHeadersCollected += 1;
+                        if (totalHeadersCollected > maxHeadersCount) {
+                            throw new IOException("The attachment contains more headers than are permitted");
+                        }
+                    }
                     buffer.setLength(0);
                 }
                 // add this to the accumulator
@@ -108,8 +137,11 @@ final class AttachmentDeserializerUtil {
         }
 
         // if we have a line pending in the buffer, flush it
-        if (buffer.length() > 0) {
-            addHeaderLine(heads, buffer, maxHeadersCount);
+        if (buffer.length() > 0 && addHeaderLine(heads, buffer, maxHeadersCount, maxHeaderLength)) {
+            totalHeadersCollected += 1;
+            if (totalHeadersCollected > maxHeadersCount) {
+                throw new IOException("The attachment contains more headers than are permitted");
+            }
         }
         return heads;
     }
@@ -143,12 +175,12 @@ final class AttachmentDeserializerUtil {
         return buffer.length() != 0;
     }
 
-    private static void addHeaderLine(Map<String, List<String>> heads, StringBuilder line, 
-            int maxHeadersCount) throws IOException {
+    private static boolean addHeaderLine(Map<String, List<String>> heads, StringBuilder line, 
+            int maxHeadersCount, int maxHeaderLength) throws IOException {
         // null lines are a nop
         final int size = line.length();
         if (size == 0) {
-            return;
+            return false;
         }
         int separator = line.indexOf(":");
         final String name;
@@ -174,7 +206,12 @@ final class AttachmentDeserializerUtil {
             throw new IOException("The attachment contains more headers than are permitted");
         }
         List<String> v = heads.computeIfAbsent(name, k -> new ArrayList<>(1));
-        v.add(value);
+        final int headerSize = v.stream().mapToInt(String::length).sum();
+        if ((headerSize + value.length()) > maxHeaderLength) {
+            LOG.fine("The attachment header size has exceeded the configured parameter: " + maxHeaderLength);
+            throw new HeaderSizeExceededException();
+        }
+        return v.add(value);
     }
 
 

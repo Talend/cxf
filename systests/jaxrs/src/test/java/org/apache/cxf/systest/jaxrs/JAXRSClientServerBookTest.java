@@ -36,6 +36,8 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.zip.GZIPInputStream;
 
 import javax.xml.namespace.QName;
@@ -211,12 +213,44 @@ public class JAXRSClientServerBookTest extends AbstractBusClientServerTestBase {
         WebClient wc = WebClient.create(address);
         wc.acceptEncoding("gzip,deflate");
         wc.encoding("gzip");
-        InputStream r = wc.get(InputStream.class);
-        assertNotNull(r);
-        GZIPInputStream in = new GZIPInputStream(r);
+        Response r = wc.get();
+        assertEquals("gzip", r.getHeaderString("Content-Encoding"));
+        assertEquals("Accept-Encoding", r.getHeaderString("Vary"));
+        GZIPInputStream in = new GZIPInputStream(r.readEntity(InputStream.class));
         String s = IOUtils.toString(in);
         in.close();
         assertTrue(s, s.contains("id>124"));
+    }
+
+    @Test
+    public void testGetBookQueryNoGZIP() throws Exception {
+        String address = "http://localhost:" + PORT + "/bookstore/";
+        WebClient wc = WebClient.create(address);
+        wc.acceptEncoding("identity");
+        Response r = wc.get();
+        assertNull(r.getHeaderString("Content-Encoding"));
+        // the response would have been compressed if the client had accepted gzip
+        assertEquals("Accept-Encoding", r.getHeaderString("Vary"));
+        String s = r.readEntity(String.class);
+        assertTrue(s, s.contains("id>124"));
+    }
+
+    @Test
+    public void testGetBookNotModifiedVary() throws Exception {
+        String address = "http://localhost:" + PORT + "/bookstore/books/response3/123";
+        for (String encoding : new String[] {"identity", null, "gzip"}) {
+            WebClient wc = WebClient.create(address).accept("application/xml");
+            if (encoding != null) {
+                wc.acceptEncoding(encoding);
+            }
+            wc.header("If-Modified-Since", "Wed, 21 Oct 2015 07:28:00 GMT");
+            try (Response response = wc.get()) {
+                assertEquals(304, response.getStatus());
+                assertEquals("Accept-Encoding", response.getHeaderString("Vary"));
+                assertNull(response.getHeaderString("Content-Encoding"));
+                assertFalse(response.hasEntity());
+            }
+        }
     }
 
     @Test
@@ -341,6 +375,54 @@ public class JAXRSClientServerBookTest extends AbstractBusClientServerTestBase {
         wc.type(MediaType.APPLICATION_FORM_URLENCODED);
         Response r = wc.post(new ByteArrayInputStream("".getBytes()));
         assertEquals("empty form", r.readEntity(String.class));
+    }
+
+    @Test
+    public void testTooManyFormParams() throws Exception {
+        // Exceeding 500 limit
+        String params = IntStream.range(0, 501).mapToObj(i -> "param" + i + "=" + i).collect(Collectors.joining("&"));
+        String address = "http://localhost:" + PORT + "/bookstore/form";
+        WebClient wc = WebClient.create(address);
+        wc.type(MediaType.APPLICATION_FORM_URLENCODED);
+        Response r = wc.post(new ByteArrayInputStream(params.getBytes(StandardCharsets.UTF_8)));
+        assertThat("max form params limit reached",  r.getStatus(), equalTo(413));
+    }
+
+    @Test
+    public void testTooManyFormParamsUsingForm() throws Exception {
+        // Exceeding 500 limit
+        String params = IntStream.range(0, 501).mapToObj(i -> "id" + i + "=" + i).collect(Collectors.joining("&"));
+        String address = "http://localhost:" + PORT + "/bookstore/formParams/1";
+        WebClient wc = WebClient.create(address);
+        wc.type(MediaType.APPLICATION_FORM_URLENCODED);
+        Response r = wc.post(new ByteArrayInputStream(params.getBytes(StandardCharsets.UTF_8)));
+        assertThat("max form params limit reached",  r.getStatus(), equalTo(413));
+    }
+    
+    @Test
+    public void testTooLargeFormParams() throws Exception {
+        // Exceeding 100Mb limit
+        String params = IntStream.range(0, 110)
+            .mapToObj(i -> "param" + i + "="
+                + new String(Integer.toString(i)).repeat(524800)).collect(Collectors.joining("&"));
+        String address = "http://localhost:" + PORT + "/bookstore/form";
+        WebClient wc = WebClient.create(address);
+        wc.type(MediaType.APPLICATION_FORM_URLENCODED);
+        Response r = wc.post(new ByteArrayInputStream(params.getBytes(StandardCharsets.UTF_8)));
+        assertThat("max form params limit reached",  r.getStatus(), equalTo(500));
+    }
+
+    @Test
+    public void testTooLargeFormParamsUsingForm() throws Exception {
+        // Exceeding 100Mb limit
+        String params = IntStream.range(0, 150)
+            .mapToObj(i -> "id" + i + "="
+                + new String(Integer.toString(i)).repeat(524800)).collect(Collectors.joining("&"));
+        String address = "http://localhost:" + PORT + "/bookstore/formParams/1";
+        WebClient wc = WebClient.create(address);
+        wc.type(MediaType.APPLICATION_FORM_URLENCODED);
+        Response r = wc.post(new ByteArrayInputStream(params.getBytes(StandardCharsets.UTF_8)));
+        assertThat("max form params limit reached",  r.getStatus(), equalTo(500));
     }
 
     @Test
@@ -1136,7 +1218,7 @@ public class JAXRSClientServerBookTest extends AbstractBusClientServerTestBase {
     public void testPropogateException2() throws Exception {
         String data = "<ns1:XMLFault xmlns:ns1=\"http://cxf.apache.org/bindings/xformat\">"
             + "<ns1:faultstring xmlns:ns1=\"http://cxf.apache.org/bindings/xformat\">"
-            + "org.apache.cxf.systest.jaxrs.BookNotFoundFault: Book Exception</ns1:faultstring>"
+            + "Book Exception</ns1:faultstring>"
             + "</ns1:XMLFault>";
         getAndCompare("http://localhost:" + PORT + "/bookstore/propagate-exception2",
                       data, "application/xml", null, 500);

@@ -35,6 +35,7 @@ import org.apache.cxf.service.model.BindingOperationInfo;
 import org.junit.Before;
 import org.junit.Test;
 
+import static org.junit.Assert.assertEquals;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -192,9 +193,144 @@ public class SimpleAuthorizingInterceptorTest {
         in.handleMessage(message);
     }
 
+    @Test(expected = AccessDeniedException.class)
+    public void testDenyWithDenyRolesFromUserRolesMap() {
+        SimpleAuthorizingInterceptor in = createSimpleAuthorizingInterceptorWithDenyRoles("role1");
+        in.setUserRolesMap(Collections.singletonMap("testUser", "role1"));
+        in.handleMessage(message);
+    }
+
+    @Test(expected = AccessDeniedException.class)
+    public void testDenyWithDenyRolesFromSecurityContextAndUserRolesMap() {
+        SimpleAuthorizingInterceptor in = createSimpleAuthorizingInterceptorWithDenyRoles("testRole");
+        in.setUserRolesMap(Collections.singletonMap("testUser", "role1"));
+        in.handleMessage(message);
+    }
+
+    @Test
+    public void testPermitWithDenyRolesAndUserRolesMap() {
+        SimpleAuthorizingInterceptor in = createSimpleAuthorizingInterceptorWithDenyRoles("frogs");
+        in.setUserRolesMap(Collections.singletonMap("testUser", "role1"));
+        in.handleMessage(message);
+    }
+
+    @Test
+    public void testPermitWithDenyRolesUserNotInUserRolesMap() {
+        SimpleAuthorizingInterceptor in = createSimpleAuthorizingInterceptorWithDenyRoles("frogs");
+        in.setUserRolesMap(Collections.singletonMap("otherUser", "role1"));
+        in.handleMessage(message);
+    }
+
+    @Test(expected = AccessDeniedException.class)
+    public void testDenyWithDenyRolesConfigurationOnly() {
+        SimpleAuthorizingInterceptor in = createSimpleAuthorizingInterceptorWithDenyRoles("role1");
+        in.setCheckConfiguredRolesOnly(true);
+        in.setUserRolesMap(Collections.singletonMap("testUser", "role1"));
+        in.handleMessage(message);
+    }
+
+    @Test
+    public void testPermitWithDenyRolesConfigurationOnly() {
+        // Only the configured roles are checked, so the security context's testRole is ignored
+        SimpleAuthorizingInterceptor in = createSimpleAuthorizingInterceptorWithDenyRoles("testRole");
+        in.setCheckConfiguredRolesOnly(true);
+        in.setUserRolesMap(Collections.singletonMap("testUser", "role1"));
+        in.handleMessage(message);
+    }
+
+    @Test
+    public void testPermitWithDenyRolesConfigurationOnlyNoUserRolesMap() {
+        SimpleAuthorizingInterceptor in = createSimpleAuthorizingInterceptorWithDenyRoles("frogs");
+        in.setCheckConfiguredRolesOnly(true);
+        in.handleMessage(message);
+    }
+
+    @Test(expected = AccessDeniedException.class)
+    public void testDenyAllConfigurationOnly() {
+        SimpleAuthorizingInterceptor in = createSimpleAuthorizingInterceptorWithDenyRoles("*");
+        in.setCheckConfiguredRolesOnly(true);
+        in.setUserRolesMap(Collections.singletonMap("testUser", "role1"));
+        in.handleMessage(message);
+    }
+
+    @Test
+    public void testMethodSignatureRoles() throws Exception {
+        Method transfer = TestService.class.getMethod("transfer", String.class, long.class);
+        SimpleAuthorizingInterceptor in = new SimpleAuthorizingInterceptor();
+        in.setMethodRolesMap(Collections.singletonMap("void transfer(java.lang.String, long)", "admin"));
+        assertEquals(Collections.singletonList("admin"), in.getExpectedRoles(transfer));
+    }
+
+    @Test
+    public void testMethodSignatureRolesIgnoreWhitespace() throws Exception {
+        Method transfer = TestService.class.getMethod("transfer", String.class, long.class);
+        for (String key : new String[] {"void transfer(java.lang.String,long)",
+            " void  transfer( java.lang.String ,  long ) ", "void transfer(java.lang.String,\tlong)"}) {
+            SimpleAuthorizingInterceptor in = new SimpleAuthorizingInterceptor();
+            in.setMethodRolesMap(Collections.singletonMap(key, "admin"));
+            assertEquals(key, Collections.singletonList("admin"), in.getExpectedRoles(transfer));
+        }
+    }
+
+    @Test
+    public void testMethodSignatureRolesAddedDirectly() throws Exception {
+        Method transfer = TestService.class.getMethod("transfer", String.class, long.class);
+        SimpleAuthorizingInterceptor in = new SimpleAuthorizingInterceptor();
+        in.methodRolesMap.put(in.createMethodSig(transfer), Collections.singletonList("admin"));
+        assertEquals(Collections.singletonList("admin"), in.getExpectedRoles(transfer));
+    }
+
+    @Test
+    public void testCustomMethodSigAddedDirectly() throws Exception {
+        Method transfer = TestService.class.getMethod("transfer", String.class, long.class);
+        SimpleAuthorizingInterceptor in = new SimpleAuthorizingInterceptor() {
+            @Override
+            protected String createMethodSig(Method m) {
+                return super.createMethodSig(m).replace(", ", ",");
+            }
+        };
+        in.methodRolesMap.put(in.createMethodSig(transfer), Collections.singletonList("admin"));
+        assertEquals(Collections.singletonList("admin"), in.getExpectedRoles(transfer));
+    }
+
+    @Test
+    public void testMethodSignatureRolesNoParameters() throws Exception {
+        Method echo = TestService.class.getMethod("echo");
+        SimpleAuthorizingInterceptor in = new SimpleAuthorizingInterceptor();
+        in.setMethodRolesMap(Collections.singletonMap("void echo( )", "admin"));
+        assertEquals(Collections.singletonList("admin"), in.getExpectedRoles(echo));
+    }
+
+    @Test
+    public void testSecureAnnotationsSignatureRoles() throws Exception {
+        SecureAnnotationsInterceptor in = new SecureAnnotationsInterceptor();
+        in.setSecuredObject(new AnnotatedService());
+        assertEquals(Collections.singletonList("admin"),
+            in.getExpectedRoles(AnnotatedService.class.getMethod("transfer", String.class, long.class)));
+        assertEquals(Collections.singletonList("user"),
+            in.getExpectedRoles(AnnotatedService.class.getMethod("transfer", String.class)));
+    }
+
     private static final class TestService {
         @SuppressWarnings("unused")
         public void echo() {
+
+        }
+
+        @SuppressWarnings("unused")
+        public void transfer(String account, long amount) {
+
+        }
+    }
+
+    public static class AnnotatedService {
+        @jakarta.annotation.security.RolesAllowed("admin")
+        public void transfer(String account, long amount) {
+
+        }
+
+        @jakarta.annotation.security.RolesAllowed("user")
+        public void transfer(String account) {
 
         }
     }

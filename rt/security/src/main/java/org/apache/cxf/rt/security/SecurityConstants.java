@@ -36,6 +36,7 @@ import java.util.Set;
  * More specific configuration tags for WS-SecurityPolicy are configured in the SecurityConstants
  * class in the cxf-rt-ws-security module, which extends this class.
  */
+@SuppressWarnings("PMD.InstantiableUtilityClass")
 public class SecurityConstants {
 
     //
@@ -204,7 +205,8 @@ public class SecurityConstants {
     /**
      * A String of regular expressions (separated by the value specified for CERT_CONSTRAINTS_SEPARATOR)
      * which will be applied to the subject DN of the certificate used for signature validation, after trust
-     * verification of the certificate chain associated with the certificate.
+     * verification of the certificate chain associated with the certificate. It is applied by the WS-Security
+     * (DOM + streaming) interceptors, by the SamlTokenInterceptor and by the JAX-RS XML Signature handlers.
      */
     public static final String SUBJECT_CERT_CONSTRAINTS = "security.subject.cert.constraints";
 

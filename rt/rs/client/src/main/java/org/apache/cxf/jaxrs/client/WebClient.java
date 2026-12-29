@@ -359,8 +359,8 @@ public class WebClient extends AbstractClient {
      * Does HTTP invocation
      * @param httpMethod HTTP method
      * @param body request body, can be null
-     * @return JAXRS Response, entity may hold a string representaion of
-     *         error message if client or server error occured
+     * @return JAXRS Response, entity may hold a string representation of
+     *         error message if client or server error occurred
      */
     public Response invoke(String httpMethod, Object body) {
         return doInvoke(httpMethod, body, null, Response.class, Response.class);
@@ -1033,12 +1033,21 @@ public class WebClient extends AbstractClient {
                 }
             }
             if (cb.getResponseClass() == null || Response.class.equals(cb.getResponseClass())) {
-                cb.handleResponse(message, new Object[] {r});
+                try {
+                    cb.handleResponse(message, new Object[] {r});
+                } catch (Throwable t) {
+                    cb.handleException(message, t);
+                }
             } else if (r.getStatus() >= 300) {
                 cb.handleException(message, convertToWebApplicationException(r));
             } else {
-                cb.handleResponse(message, new Object[] {r.getEntity()});
-                closeAsyncResponseIfPossible(r, message, cb);
+                try {
+                    cb.handleResponse(message, new Object[] {r.getEntity()});
+                } catch (Throwable t) {
+                    cb.handleException(message, t);
+                } finally {
+                    closeAsyncResponseIfPossible(r, message, cb);
+                }
             }
         }
     }
@@ -1201,7 +1210,7 @@ public class WebClient extends AbstractClient {
         }
     }
 
-
+    @SuppressWarnings("PMD.ProtectedMemberInFinalClass")
     private final class BodyWriter extends AbstractBodyWriter {
 
         protected void doWriteBody(Message outMessage,

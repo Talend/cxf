@@ -22,12 +22,18 @@ package org.apache.cxf.tools.common.model;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.StringReader;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
 
 import org.w3c.dom.Element;
 
 import jakarta.jws.soap.SOAPBinding;
 import org.apache.cxf.tools.common.ToolException;
+import org.apache.cxf.tools.util.JavaSourceEscaper;
 
 public class JavaInterface implements JavaAnnotatable {
 
@@ -74,6 +80,7 @@ public class JavaInterface implements JavaAnnotatable {
                         }
                     }
                     if (pfx != null) {
+                        s2 = escapeJavaDocContent(s2);
                         if (d2.length() > 0) {
                             d2.append('\n');
                         }
@@ -88,10 +95,21 @@ public class JavaInterface implements JavaAnnotatable {
                 }
                 d = d2.toString();
             } catch (IOException ex) {
-                //ignore, use the raw value
+                //ignore, use the escaped value
+                d = escapeJavaDocContent(d);
             }
         }
         return d;
+    }
+
+    /**
+     * Make sure documentation text taken from a WSDL or WADL cannot terminate
+     * the enclosing comment block.
+     *
+     * @see JavaSourceEscaper#escapeJavaDocContent(String)
+     */
+    public static String escapeJavaDocContent(String s) {
+        return JavaSourceEscaper.escapeJavaDocContent(s);
     }
 
     public void setWebServiceName(String wsn) {

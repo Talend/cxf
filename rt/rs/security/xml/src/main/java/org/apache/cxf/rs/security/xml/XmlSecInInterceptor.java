@@ -28,6 +28,7 @@ import java.util.Collection;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -62,6 +63,7 @@ import org.apache.wss4j.common.crypto.Crypto;
 import org.apache.wss4j.common.crypto.CryptoType;
 import org.apache.wss4j.common.ext.WSPasswordCallback;
 import org.apache.wss4j.common.ext.WSSecurityException;
+import org.apache.xml.security.encryption.XMLCipher;
 import org.apache.xml.security.exceptions.XMLSecurityException;
 import org.apache.xml.security.stax.ext.InboundXMLSec;
 import org.apache.xml.security.stax.ext.XMLSec;
@@ -73,6 +75,7 @@ import org.apache.xml.security.stax.securityEvent.SecurityEvent;
 import org.apache.xml.security.stax.securityEvent.SecurityEventConstants;
 import org.apache.xml.security.stax.securityEvent.SecurityEventConstants.Event;
 import org.apache.xml.security.stax.securityEvent.SecurityEventListener;
+import org.apache.xml.security.stax.securityEvent.SignedElementSecurityEvent;
 import org.apache.xml.security.stax.securityEvent.TokenSecurityEvent;
 import org.apache.xml.security.stax.securityToken.SecurityToken;
 
@@ -82,6 +85,16 @@ import org.apache.xml.security.stax.securityToken.SecurityToken;
 public class XmlSecInInterceptor extends AbstractPhaseInterceptor<Message> implements ReaderInterceptor  {
 
     private static final Logger LOG = LogUtils.getL7dLogger(XmlSecInInterceptor.class);
+    private static final String SECURITY_PROCESSING_FAILED = "Security processing failed";
+
+    private static final Set<String> ALLOWED_TRANSFORMS = Set.of(
+        XMLSecurityConstants.NS_XMLDSIG_ENVELOPED_SIGNATURE,
+        XMLSecurityConstants.NS_C14N_OMIT_COMMENTS,
+        XMLSecurityConstants.NS_C14N_WITH_COMMENTS,
+        XMLSecurityConstants.NS_C14N11_OMIT_COMMENTS,
+        XMLSecurityConstants.NS_C14N11_WITH_COMMENTS,
+        XMLSecurityConstants.NS_C14N_EXCL_OMIT_COMMENTS,
+        XMLSecurityConstants.NS_C14N_EXCL_WITH_COMMENTS);
 
     private EncryptionProperties encryptionProperties;
     private SignatureProperties sigProps;
@@ -134,7 +147,8 @@ public class XmlSecInInterceptor extends AbstractPhaseInterceptor<Message> imple
             inMsg.setContent(XMLStreamReader.class, newXmlStreamReader);
 
         } catch (XMLStreamException | XMLSecurityException | IOException | UnsupportedCallbackException e) {
-            throwFault(e.getMessage(), e);
+            // Don't return the exception message to the client, it is logged instead
+            throwFault(SECURITY_PROCESSING_FAILED, e);
         }
     }
 
@@ -243,11 +257,16 @@ public class XmlSecInInterceptor extends AbstractPhaseInterceptor<Message> imple
             @Override
             public void registerSecurityEvent(SecurityEvent securityEvent) throws XMLSecurityException {
                 if (securityEvent.getSecurityEventType() == SecurityEventConstants.AlgorithmSuite) {
+                    final AlgorithmSuiteSecurityEvent algorithmSuiteSecurityEvent =
+                        (AlgorithmSuiteSecurityEvent)securityEvent;
+                    checkSignatureTransform(algorithmSuiteSecurityEvent);
                     if (encryptionProperties != null) {
-                        checkEncryptionAlgorithms((AlgorithmSuiteSecurityEvent)securityEvent);
+                        checkEncryptionAlgorithms(algorithmSuiteSecurityEvent);
+                    } else {
+                        checkDefaultKeyTransportAlgorithm(algorithmSuiteSecurityEvent);
                     }
                     if (sigProps != null) {
-                        checkSignatureAlgorithms((AlgorithmSuiteSecurityEvent)securityEvent);
+                        checkSignatureAlgorithms(algorithmSuiteSecurityEvent);
                     }
                 } else if (securityEvent.getSecurityEventType() != SecurityEventConstants.EncryptedKeyToken
                     && securityEvent instanceof TokenSecurityEvent<?>) {
@@ -260,6 +279,17 @@ public class XmlSecInInterceptor extends AbstractPhaseInterceptor<Message> imple
         msg.put(SecurityEvent.class.getName() + ".in", incomingSecurityEventList);
 
         return securityEventListener;
+    }
+
+    // Only allow transforms which cover the whole of the signed element, so that
+    // no unsigned content is passed on to the application
+    private void checkSignatureTransform(AlgorithmSuiteSecurityEvent event)
+        throws XMLSecurityException {
+        if (XMLSecurityConstants.SigTransform.equals(event.getAlgorithmUsage())
+            && !ALLOWED_TRANSFORMS.contains(event.getAlgorithmURI())) {
+            throw new XMLSecurityException("empty", new Object[] {"The signature transformation algorithm "
+                + event.getAlgorithmURI() + " is not allowed"});
+        }
     }
 
     private void checkEncryptionAlgorithms(AlgorithmSuiteSecurityEvent event)
@@ -279,6 +309,16 @@ public class XmlSecInInterceptor extends AbstractPhaseInterceptor<Message> imple
             && encryptionProperties.getEncryptionDigestAlgo() != null
             && !encryptionProperties.getEncryptionDigestAlgo().equals(event.getAlgorithmURI())) {
             throw new XMLSecurityException("empty", new Object[] {"The encryption digest algorithm "
+                + event.getAlgorithmURI() + " is not allowed"});
+        }
+    }
+
+    // RSA-OAEP is the required default Key Transport Algorithm, as in AbstractXmlEncInHandler
+    private static void checkDefaultKeyTransportAlgorithm(AlgorithmSuiteSecurityEvent event)
+        throws XMLSecurityException {
+        if (XMLSecurityConstants.Asym_Key_Wrap.equals(event.getAlgorithmUsage())
+            && !XMLCipher.RSA_OAEP.equals(event.getAlgorithmURI())) {
+            throw new XMLSecurityException("empty", new Object[] {"The key transport algorithm "
                 + event.getAlgorithmURI() + " is not allowed"});
         }
     }
@@ -361,7 +401,7 @@ public class XmlSecInInterceptor extends AbstractPhaseInterceptor<Message> imple
 
 
     protected void throwFault(String error, Exception ex) {
-        LOG.warning(error);
+        LOG.warning(ex == null ? error : error + " - " + ex.getMessage());
         Response response = JAXRSUtils.toResponseBuilder(400).entity(error).type("text/plain").build();
         throw ExceptionUtils.toBadRequestException(null, response);
     }
@@ -503,6 +543,14 @@ public class XmlSecInInterceptor extends AbstractPhaseInterceptor<Message> imple
                         new XMLSecurityException("empty", new Object[] {"The request was not signed"});
                     throwFault(ex.getMessage(), ex);
                 }
+                // The signature must cover the document root, otherwise unsigned content
+                // around the signed element would be passed on to the application
+                if (!isRootSigned(incomingSecurityEventList)) {
+                    LOG.warning("The request root element was not signed");
+                    XMLSecurityException ex = new XMLSecurityException("empty",
+                        new Object[] {"The request root element was not signed"});
+                    throwFault(ex.getMessage(), ex);
+                }
             }
 
             if (encryptionRequired) {
@@ -516,6 +564,18 @@ public class XmlSecInInterceptor extends AbstractPhaseInterceptor<Message> imple
                 }
             }
 
+        }
+
+        private boolean isRootSigned(List<SecurityEvent> incomingSecurityEventList) {
+            for (SecurityEvent incomingEvent : incomingSecurityEventList) {
+                if (incomingEvent.getSecurityEventType() == SecurityEventConstants.SignedElement) {
+                    SignedElementSecurityEvent signedEvent = (SignedElementSecurityEvent)incomingEvent;
+                    if (signedEvent.isSigned() && signedEvent.getElementPath().size() == 1) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private boolean isEventInResults(Event event, List<SecurityEvent> incomingSecurityEventList) {

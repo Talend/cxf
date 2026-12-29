@@ -25,9 +25,18 @@ import java.security.PrivateKey;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
@@ -44,6 +53,7 @@ import org.apache.wss4j.common.saml.SamlAssertionWrapper;
 import org.apache.wss4j.common.saml.bean.AudienceRestrictionBean;
 import org.apache.wss4j.common.saml.bean.ConditionsBean;
 import org.apache.wss4j.common.saml.bean.SubjectConfirmationDataBean;
+import org.apache.wss4j.common.saml.builder.SAML2ComponentBuilder;
 import org.apache.wss4j.common.saml.builder.SAML2Constants;
 import org.apache.wss4j.common.util.Loader;
 import org.opensaml.saml.common.SignableSAMLObject;
@@ -666,6 +676,322 @@ public class SAMLSSOResponseValidatorTest {
         }
     }
 
+    @org.junit.Test
+    public void testReplayedResponseIsRejected() throws Exception {
+        SubjectConfirmationDataBean subjectConfirmationData = new SubjectConfirmationDataBean();
+        subjectConfirmationData.setAddress("http://apache.org");
+        subjectConfirmationData.setInResponseTo("12345");
+        subjectConfirmationData.setNotAfter(Instant.now().plus(Duration.ofMinutes(5)));
+        subjectConfirmationData.setRecipient("http://recipient.apache.org");
+
+        Response response = createResponse(subjectConfirmationData);
+
+        TokenReplayCache<String> replayCache = new EHCacheTokenReplayCache();
+        try {
+            SAMLSSOResponseValidator validator = createReplayValidator(replayCache);
+
+            SSOValidatorResponse validateSamlResponse = validator.validateSamlResponse(response, true);
+            assertEquals(response.getID(), validateSamlResponse.getResponseId());
+
+            // The same (POST binding) response is replayed
+            try {
+                validator.validateSamlResponse(copyResponse(response), true);
+                fail("Expected failure on replayed response");
+            } catch (WSSecurityException ex) {
+                // expected
+            }
+        } finally {
+            replayCache.close();
+        }
+    }
+
+    @org.junit.Test
+    public void testReplayedRedirectBindingResponseIsRejected() throws Exception {
+        SubjectConfirmationDataBean subjectConfirmationData = new SubjectConfirmationDataBean();
+        subjectConfirmationData.setAddress("http://apache.org");
+        subjectConfirmationData.setInResponseTo("12345");
+        subjectConfirmationData.setNotAfter(Instant.now().plus(Duration.ofMinutes(5)));
+        subjectConfirmationData.setRecipient("http://recipient.apache.org");
+
+        Response response = createResponse(subjectConfirmationData);
+
+        TokenReplayCache<String> replayCache = new EHCacheTokenReplayCache();
+        try {
+            SAMLSSOResponseValidator validator = createReplayValidator(replayCache);
+
+            SSOValidatorResponse validateSamlResponse = validator.validateSamlResponse(response, false);
+            assertEquals(response.getID(), validateSamlResponse.getResponseId());
+
+            // The same (redirect binding) response is replayed
+            try {
+                validator.validateSamlResponse(copyResponse(response), false);
+                fail("Expected failure on replayed response");
+            } catch (WSSecurityException ex) {
+                // expected
+            }
+
+            // The same response is replayed via the POST binding
+            try {
+                validator.validateSamlResponse(copyResponse(response), true);
+                fail("Expected failure on replayed response");
+            } catch (WSSecurityException ex) {
+                // expected
+            }
+        } finally {
+            replayCache.close();
+        }
+    }
+
+    // Two copies of the same response are validated concurrently, with the replay cache arranged so
+    // that both threads look the assertion id up before either of them has stored it. Only one of
+    // them may be accepted.
+    @org.junit.Test
+    public void testConcurrentlyReplayedResponseIsAcceptedOnce() throws Exception {
+        SubjectConfirmationDataBean subjectConfirmationData = new SubjectConfirmationDataBean();
+        subjectConfirmationData.setAddress("http://apache.org");
+        subjectConfirmationData.setInResponseTo("12345");
+        subjectConfirmationData.setNotAfter(Instant.now().plus(Duration.ofMinutes(5)));
+        subjectConfirmationData.setRecipient("http://recipient.apache.org");
+
+        Response response = createResponse(subjectConfirmationData);
+
+        final int threads = 2;
+        TokenReplayCache<String> replayCache = new InterleavingTokenReplayCache(threads);
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        try {
+            SAMLSSOResponseValidator validator = createReplayValidator(replayCache);
+
+            AtomicInteger accepted = new AtomicInteger();
+            List<Future<?>> futures = new ArrayList<>(threads);
+            for (int t = 0; t < threads; t++) {
+                final Response replayedResponse = copyResponse(response);
+                futures.add(executor.submit(() -> {
+                    try {
+                        validator.validateSamlResponse(replayedResponse, true);
+                        accepted.incrementAndGet();
+                    } catch (WSSecurityException ex) {
+                        // expected for all but one of the submissions
+                    }
+                    return null;
+                }));
+            }
+            for (Future<?> future : futures) {
+                future.get(30, TimeUnit.SECONDS);
+            }
+            assertEquals("The replayed response was accepted more than once", 1, accepted.get());
+        } finally {
+            executor.shutdownNow();
+            replayCache.close();
+        }
+    }
+
+    // An assertion that is valid for longer than the replay cache can hold its id could be replayed once
+    // the id has expired from the cache, so it is rejected
+    @org.junit.Test
+    public void testAssertionValidBeyondReplayCacheTTLIsRejected() throws Exception {
+        Response response = createResponse(createLongLivedSubjectConfirmationData());
+
+        TokenReplayCache<String> replayCache = new EHCacheTokenReplayCache();
+        try {
+            SAMLSSOResponseValidator validator = createReplayValidator(replayCache);
+            try {
+                validator.validateSamlResponse(response, true);
+                fail("Expected failure as the assertion is valid for longer than the replay cache holds it");
+            } catch (WSSecurityException ex) {
+                // expected
+            }
+        } finally {
+            replayCache.close();
+        }
+    }
+
+    @org.junit.Test
+    public void testAssertionValidBeyondReplayCacheTTLIsAllowed() throws Exception {
+        Response response = createResponse(createLongLivedSubjectConfirmationData());
+
+        TokenReplayCache<String> replayCache = new EHCacheTokenReplayCache();
+        try {
+            SAMLSSOResponseValidator validator = createReplayValidator(replayCache);
+            validator.setAllowAssertionsBeyondReplayCacheTTL(true);
+
+            SSOValidatorResponse validateSamlResponse = validator.validateSamlResponse(response, true);
+            assertEquals(response.getID(), validateSamlResponse.getResponseId());
+
+            // A replay is still detected
+            try {
+                validator.validateSamlResponse(copyResponse(response), true);
+                fail("Expected failure on replayed response");
+            } catch (WSSecurityException ex) {
+                // expected
+            }
+        } finally {
+            replayCache.close();
+        }
+    }
+
+    // Valid for 24 hours, longer than the max TTL of 12 hours of the default replay cache
+    private static SubjectConfirmationDataBean createLongLivedSubjectConfirmationData() {
+        SubjectConfirmationDataBean subjectConfirmationData = new SubjectConfirmationDataBean();
+        subjectConfirmationData.setAddress("http://apache.org");
+        subjectConfirmationData.setInResponseTo("12345");
+        subjectConfirmationData.setNotAfter(Instant.now().plus(Duration.ofHours(24)));
+        subjectConfirmationData.setRecipient("http://recipient.apache.org");
+        return subjectConfirmationData;
+    }
+
+    // An Assertion may contain more than one Bearer Subject Confirmation. It is checked for a replay once,
+    // rather than once per Subject Confirmation (which would reject it as a replay of itself), and its
+    // ID is cached until the latest NotOnOrAfter of them
+    @org.junit.Test
+    public void testAssertionWithTwoBearerSubjectConfirmations() throws Exception {
+        Instant notOnOrAfter = Instant.now().plus(Duration.ofMinutes(5));
+        Instant laterNotOnOrAfter = notOnOrAfter.plus(Duration.ofMinutes(5));
+        Response response = createResponse(createSubjectConfirmationData(notOnOrAfter), null, null,
+            createSubjectConfirmationData(laterNotOnOrAfter));
+
+        RecordingTokenReplayCache replayCache = new RecordingTokenReplayCache();
+        SAMLSSOResponseValidator validator = createReplayValidator(replayCache);
+
+        SSOValidatorResponse validateSamlResponse = validator.validateSamlResponse(response, true);
+        assertEquals(response.getID(), validateSamlResponse.getResponseId());
+        // NotOnOrAfter is serialized with millisecond precision
+        assertEquals(laterNotOnOrAfter.truncatedTo(ChronoUnit.MILLIS), replayCache.lastExpiry);
+
+        // The same response is replayed
+        try {
+            validator.validateSamlResponse(copyResponse(response), true);
+            fail("Expected failure on replayed response");
+        } catch (WSSecurityException ex) {
+            // expected
+        }
+    }
+
+    // The ID of an Assertion is cached until the latest NotOnOrAfter of its Bearer Subject Confirmations,
+    // so the Assertion is rejected if any of them is valid for longer than the replay cache can hold it
+    @org.junit.Test
+    public void testSecondBearerSubjectConfirmationBeyondReplayCacheTTL() throws Exception {
+        Response response = createResponse(
+            createSubjectConfirmationData(Instant.now().plus(Duration.ofMinutes(5))), null, null,
+            createSubjectConfirmationData(Instant.now().plus(Duration.ofHours(24))));
+
+        TokenReplayCache<String> replayCache = new EHCacheTokenReplayCache();
+        try {
+            SAMLSSOResponseValidator validator = createReplayValidator(replayCache);
+            try {
+                validator.validateSamlResponse(response, true);
+                fail("Expected failure as the assertion is valid for longer than the replay cache holds it");
+            } catch (WSSecurityException ex) {
+                // expected
+            }
+        } finally {
+            replayCache.close();
+        }
+    }
+
+    private static SubjectConfirmationDataBean createSubjectConfirmationData(Instant notOnOrAfter) {
+        SubjectConfirmationDataBean subjectConfirmationData = new SubjectConfirmationDataBean();
+        subjectConfirmationData.setAddress("http://apache.org");
+        subjectConfirmationData.setInResponseTo("12345");
+        subjectConfirmationData.setNotAfter(notOnOrAfter);
+        subjectConfirmationData.setRecipient("http://recipient.apache.org");
+        return subjectConfirmationData;
+    }
+
+    /**
+     * A TokenReplayCache that records the expiry it was last asked to cache an ID for
+     */
+    private static final class RecordingTokenReplayCache implements TokenReplayCache<String> {
+        private final Set<String> ids = ConcurrentHashMap.newKeySet();
+        private Instant lastExpiry;
+
+        @Override
+        public boolean contains(String id) {
+            return ids.contains(id);
+        }
+
+        @Override
+        public void putId(String id) {
+            putId(id, null);
+        }
+
+        @Override
+        public void putId(String id, Instant expiry) {
+            lastExpiry = expiry;
+            ids.add(id);
+        }
+
+        @Override
+        public void close() {
+            ids.clear();
+        }
+    }
+
+    private SAMLSSOResponseValidator createReplayValidator(TokenReplayCache<String> replayCache) {
+        SAMLSSOResponseValidator validator = new SAMLSSOResponseValidator();
+        validator.setEnforceAssertionsSigned(false);
+        validator.setIssuerIDP("http://cxf.apache.org/issuer");
+        validator.setAssertionConsumerURL("http://recipient.apache.org");
+        validator.setClientAddress("http://apache.org");
+        validator.setRequestId("12345");
+        validator.setSpIdentifier("http://service.apache.org");
+        validator.setReplayCache(replayCache);
+        return validator;
+    }
+
+    // Creates an independent copy of the response (with the same assertion id), as received by
+    // another concurrent request
+    private Response copyResponse(Response response) throws Exception {
+        Document doc = DOMUtils.createDocument();
+        Element responseElement = (Element)doc.importNode(response.getDOM(), true);
+        doc.appendChild(responseElement);
+        return (Response)OpenSAMLUtil.fromDom(responseElement);
+    }
+
+    /**
+     * A replay cache whose contains() call only returns once the expected number of threads have
+     * all called it, so that a non-atomic contains-then-putId replay check lets every one of them
+     * through, whereas putIdIfAbsent accepts exactly one.
+     */
+    private static final class InterleavingTokenReplayCache implements TokenReplayCache<String> {
+        private final TokenReplayCache<String> delegate;
+        private final CyclicBarrier barrier;
+
+        InterleavingTokenReplayCache(int threads) throws Exception {
+            this.delegate = new EHCacheTokenReplayCache();
+            this.barrier = new CyclicBarrier(threads);
+        }
+
+        @Override
+        public boolean contains(String id) {
+            try {
+                barrier.await(10, TimeUnit.SECONDS);
+            } catch (Exception ex) {
+                throw new IllegalStateException(ex);
+            }
+            return delegate.contains(id);
+        }
+
+        @Override
+        public void putId(String id) {
+            delegate.putId(id);
+        }
+
+        @Override
+        public void putId(String id, Instant expiry) {
+            delegate.putId(id, expiry);
+        }
+
+        @Override
+        public boolean putIdIfAbsent(String id, Instant expiry) {
+            return delegate.putIdIfAbsent(id, expiry);
+        }
+
+        @Override
+        public void close() throws java.io.IOException {
+            delegate.close();
+        }
+    }
+
     private Response createResponse(
         SubjectConfirmationDataBean subjectConfirmationData
     ) throws Exception {
@@ -676,6 +1002,19 @@ public class SAMLSSOResponseValidatorTest {
         SubjectConfirmationDataBean subjectConfirmationData,
         List<AudienceRestrictionBean> audienceRestrictions,
         String authnClassRef
+    ) throws Exception {
+        return createResponse(subjectConfirmationData, audienceRestrictions, authnClassRef, null);
+    }
+
+    /**
+     * Create a Response, with an Assertion with a second Bearer Subject Confirmation if
+     * secondSubjectConfirmationData is not null
+     */
+    private Response createResponse(
+        SubjectConfirmationDataBean subjectConfirmationData,
+        List<AudienceRestrictionBean> audienceRestrictions,
+        String authnClassRef,
+        SubjectConfirmationDataBean secondSubjectConfirmationData
     ) throws Exception {
         Document doc = DOMUtils.createDocument();
 
@@ -712,6 +1051,13 @@ public class SAMLSSOResponseValidatorTest {
         SAMLCallback samlCallback = new SAMLCallback();
         SAMLUtil.doSAMLCallback(callbackHandler, samlCallback);
         SamlAssertionWrapper assertion = new SamlAssertionWrapper(samlCallback);
+
+        if (secondSubjectConfirmationData != null) {
+            assertion.getSaml2().getSubject().getSubjectConfirmations().add(
+                SAML2ComponentBuilder.createSubjectConfirmation(SAML2Constants.CONF_BEARER,
+                    SAML2ComponentBuilder.createSubjectConfirmationData(secondSubjectConfirmationData, null),
+                    null));
+        }
 
         response.getAssertions().add(assertion.getSaml2());
 

@@ -72,7 +72,7 @@ public class SharedInputBuffer extends ExpandableBuffer {
     }
 
     public int consumeContent(final ByteBuffer buffer, boolean last) throws IOException {
-        if (this.shutdown) {
+        if (this.shutdown || this.endOfStream) {
             return -1;
         }
 
@@ -96,15 +96,17 @@ public class SharedInputBuffer extends ExpandableBuffer {
                 this.endOfStream = true;
             }
 
-            if (!buffer().hasRemaining() && !this.endOfStream) {
+            // Wake up a reader waiting for data before waiting for the buffer to be drained: only
+            // the reader signals suspendInput, once it has drained the buffer
+            this.condition.signalAll();
+
+            if (!buffer().hasRemaining() && !this.endOfStream && !this.shutdown) {
                 try {
                     suspendInput.await();
                 } catch (InterruptedException ex) {
                     throw new IOException("Interrupted while waiting buffer to be drained ");
                 }
             }
-
-            this.condition.signalAll();
 
             if (totalRead > 0) {
                 return totalRead;
@@ -184,6 +186,7 @@ public class SharedInputBuffer extends ExpandableBuffer {
         this.endOfStream = true;
         this.lock.lock();
         try {
+            this.suspendInput.signalAll();
             this.condition.signalAll();
         } finally {
             this.lock.unlock();
@@ -197,6 +200,7 @@ public class SharedInputBuffer extends ExpandableBuffer {
         this.shutdown = true;
         this.lock.lock();
         try {
+            this.suspendInput.signalAll();
             this.condition.signalAll();
         } finally {
             this.lock.unlock();

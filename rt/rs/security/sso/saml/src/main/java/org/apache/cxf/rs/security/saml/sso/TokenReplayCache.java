@@ -19,17 +19,11 @@
 
 package org.apache.cxf.rs.security.saml.sso;
 
-import java.io.Closeable;
-import java.io.IOException;
-import java.time.Instant;
+/**
+ * The replay cache type used by the SAML SSO module. It extends the common
+ * {@link org.apache.cxf.rs.security.common.TokenReplayCache} (which defines all of its methods), and is
+ * kept so that existing implementations and configurations continue to work unchanged.
+ */
+public interface TokenReplayCache<T> extends org.apache.cxf.rs.security.common.TokenReplayCache<T> {
 
-public interface TokenReplayCache<T> extends Closeable {
-
-    boolean contains(T id);
-
-    void putId(T id);
-
-    void putId(T id, Instant expiry);
-
-    void close() throws IOException;
 }

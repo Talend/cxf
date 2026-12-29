@@ -43,6 +43,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.apache.cxf.common.CXFPermissions;
 import org.apache.cxf.common.classloader.ClassLoaderUtils;
@@ -65,10 +67,20 @@ public class URIResolver implements AutoCloseable {
     private static final Logger LOG = LogUtils.getLogger(URIResolver.class);
     private static final String ALLOWED_URL_SCHEMES_PROPERTY =
         "org.apache.cxf.resource.uriresolver.allowedSchemes";
+    // "nested" (Spring Boot 3.2+ fat jars, e.g. jar:nested:/app.jar/!BOOT-INF/lib/x.jar!/a.xsd) refers to a
+    // local file. "war" (Tomcat with unpackWARs="false") wraps the URL of the WAR, so it is also an archive scheme
     private static final Set<String> DEFAULT_ALLOWED_URL_SCHEMES =
         Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList("file", "http", "https", "jar", "zip", "wsjar", "local", "classpath", "vfs",
-                    "resource", "bundleresource")));
+                    "resource", "bundleresource", "nested", "war")));
+    private static final Set<String> NETWORK_URL_SCHEMES =
+        Collections.unmodifiableSet(new HashSet<>(Arrays.asList("http", "https", "ftp")));
+    private static final Set<String> ARCHIVE_URL_SCHEMES =
+        Collections.unmodifiableSet(new HashSet<>(Arrays.asList("jar", "wsjar", "zip", "war")));
+    // An RFC 3986 scheme of at least two characters, so that a Windows drive letter is not taken for one
+    private static final Pattern URL_SCHEME = Pattern.compile("^([a-zA-Z][a-zA-Z0-9+.-]+):");
+    private static final Set<String> ADDITIONAL_LOCAL_URL_SCHEMES =
+        Collections.unmodifiableSet(new HashSet<>(Arrays.asList("bundle", "bundleresource")));
 
     private Map<String, LoadingByteArrayOutputStream> cache = new HashMap<>();
     private File file;
@@ -451,18 +463,114 @@ public class URIResolver implements AutoCloseable {
     }
 
     /**
-     * Verifies that the URL scheme is permitted by URIResolver allowlist policy.
+     * Verifies that the URL scheme is permitted by URIResolver allowlist policy. For an archive URL such as
+     * jar:http://host/a.jar!/a.xsd, the archive location's scheme must also be permitted.
      */
     public static void checkAllowedScheme(URL targetUrl) throws IOException {
-        String scheme = targetUrl.getProtocol();
-        if (scheme == null) {
-            return;
-        }
-        scheme = scheme.toLowerCase(Locale.ROOT);
-        if (!getAllowedSchemes().contains(scheme)) {
+        String scheme = getDisallowedScheme(targetUrl.toString(), null);
+        if (scheme != null) {
             throw new IOException("URL scheme '" + scheme + "' is not permitted for URIResolver. "
                                   + "Allowed schemes: " + getAllowedSchemes());
         }
+    }
+
+    /**
+     * Returns the URL schemes that refer to local resources: the allowed schemes (including any configured
+     * with the "org.apache.cxf.resource.uriresolver.allowedSchemes" system property) plus the OSGi bundle
+     * schemes, minus the network schemes (http, https, ftp).
+     */
+    public static Set<String> getLocalSchemes() {
+        Set<String> local = getAllowedSchemes();
+        local.addAll(ADDITIONAL_LOCAL_URL_SCHEMES);
+        local.removeAll(NETWORK_URL_SCHEMES);
+        return local;
+    }
+
+    /**
+     * Returns whether a reference refers to a local resource, i.e. whether its scheme is one of
+     * {@link #getLocalSchemes()}. A relative reference is checked against the scheme of the base URI, or is
+     * treated as local if there is no base URI. An archive URL such as jar:http://host/a.jar!/a.xsl is checked
+     * against the scheme of the archive location. A reference that is not a valid URI is not local.
+     */
+    public static boolean isLocalReference(String href, String base) {
+        if (href == null) {
+            return false;
+        }
+        try {
+            URI uri = new URI(href);
+            if (uri.getScheme() == null) {
+                if (base == null) {
+                    return true;
+                }
+                uri = new URI(base);
+            }
+            String scheme = getInnermostScheme(uri);
+            return scheme == null || getLocalSchemes().contains(scheme);
+        } catch (URISyntaxException ex) {
+            return false;
+        }
+    }
+
+    /**
+     * Returns whether a reference may be fetched under the allowed schemes (see {@link #getAllowedSchemes()}).
+     * A relative reference is checked against the base URI, or is allowed if there is no base URI. For an
+     * archive URL such as jar:http://host/a.jar!/a.xsd, the archive location's scheme must also be allowed.
+     * Unlike {@link #checkAllowedScheme(URL)}, this does not need the reference to parse as a URL or URI.
+     */
+    public static boolean isAllowedReference(String href, String base) {
+        return href != null && getDisallowedScheme(href, base) == null;
+    }
+
+    /**
+     * Returns the first scheme of a reference that is not allowed, as for
+     * {@link #isAllowedReference(String, String)}, or null if all of its schemes are allowed.
+     * The base URI is only used when the reference is relative, as an absolute reference resolves to itself
+     * whatever the base URI is (RFC 3986, section 5.2). A nested archive is written in the reference itself,
+     * e.g. jar:http://host/a.jar!/a.xsd, and then both "jar" and "http" are checked.
+     */
+    static String getDisallowedScheme(String href, String base) {
+        if (href == null) {
+            return null;
+        }
+        String target = href.trim();
+        if (getScheme(target) == null) {
+            if (base == null) {
+                return null;
+            }
+            target = base.trim();
+        }
+        Set<String> allowed = getAllowedSchemes();
+        String scheme = getScheme(target);
+        while (scheme != null) {
+            if (!allowed.contains(scheme)) {
+                return scheme;
+            }
+            if (!ARCHIVE_URL_SCHEMES.contains(scheme)) {
+                break;
+            }
+            // java.net.URL ignores leading whitespace and control characters in the archive location,
+            // e.g. "jar: ftp://host/a.jar!/a.xsd", so they must not hide its scheme
+            target = target.substring(scheme.length() + 1).trim();
+            scheme = getScheme(target);
+        }
+        return null;
+    }
+
+    private static String getScheme(String href) {
+        Matcher matcher = URL_SCHEME.matcher(href);
+        return matcher.find() ? matcher.group(1).toLowerCase(Locale.ROOT) : null;
+    }
+
+    private static String getInnermostScheme(URI uri) throws URISyntaxException {
+        String scheme = uri.getScheme();
+        if (scheme == null) {
+            return null;
+        }
+        scheme = scheme.toLowerCase(Locale.ROOT);
+        if (ARCHIVE_URL_SCHEMES.contains(scheme)) {
+            return getInnermostScheme(new URI(uri.getRawSchemeSpecificPart()));
+        }
+        return scheme;
     }
 
     public static Set<String> getAllowedSchemes() {
