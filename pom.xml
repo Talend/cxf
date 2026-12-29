@@ -21,7 +21,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>org.apache.cxf</groupId>
     <artifactId>cxf</artifactId>
-    <version>4.1.10</version>
+    <version>4.1.10.0tesb01</version>
     <name>Apache CXF</name>
     <description>Apache CXF is an open-source services framework that aids in 
     the development of services using front-end programming APIs, like JAX-WS 
@@ -39,15 +39,15 @@
         <url>https://issues.apache.org/jira/browse/CXF</url>
     </issueManagement>
     <properties>
-        <original.version>4.1.10</original.version>
-        <cxf.features.tesb.version>4.1.10.20261201</cxf.features.tesb.version>
-        <cxf-rt-rs-security-jose.version>4.1.10.20261007</cxf-rt-rs-security-jose.version>
+        <original.version>4.1.10.0tesb01</original.version>
+        <cxf.features.tesb.version>4.1.10.0tesb01</cxf.features.tesb.version>
+        <cxf-rt-rs-security-jose.version>4.1.10.0tesb01</cxf-rt-rs-security-jose.version>
         <cxf.tesb.version-range>[4.1,4.2)</cxf.tesb.version-range>
         <cxf.tesb.major-version-range>[4,5)</cxf.tesb.major-version-range>
-        <cxf.rs.openapi.v3.tesb.version>4.1.10</cxf.rs.openapi.v3.tesb.version>
-        <cxf.rs.swagger.ui.tesb.version>4.1.10</cxf.rs.swagger.ui.tesb.version>
-        <cxf.services.xkms.x509.repo.ldap.tesb.version>4.1.10</cxf.services.xkms.x509.repo.ldap.tesb.version>
-        <cxf.rt.transports.jms.tesb.version>4.1.10</cxf.rt.transports.jms.tesb.version>
+        <cxf.rs.openapi.v3.tesb.version>4.1.10.0tesb01</cxf.rs.openapi.v3.tesb.version>
+        <cxf.rs.swagger.ui.tesb.version>4.1.10.0tesb01</cxf.rs.swagger.ui.tesb.version>
+        <cxf.services.xkms.x509.repo.ldap.tesb.version>4.1.10.0tesb01</cxf.services.xkms.x509.repo.ldap.tesb.version>
+        <cxf.rt.transports.jms.tesb.version>4.1.10.0tesb01</cxf.rt.transports.jms.tesb.version>
 
         <cxf.async-http-client.tesb.version>2.15.0</cxf.async-http-client.tesb.version>
         <cxf.dtd.parser.tesb.version>1.4.5</cxf.dtd.parser.tesb.version>
@@ -62,7 +62,7 @@
         <cxf.camel.tesb.version>4.8.1</cxf.camel.tesb.version>
         <cxf.camel.cxf.tesb.version>4.8.1.20250901</cxf.camel.cxf.tesb.version>
         <cxf.camel.features.tesb.version>4.8.1.20250901</cxf.camel.features.tesb.version>
-        <cxf.mina.tesb.version>2.2.9</cxf.mina.tesb.version>
+        <!-- <cxf.mina.tesb.version>2.2.10</cxf.mina.tesb.version> -->
         <cxf.opensaml.tesb.version>5.1.4</cxf.opensaml.tesb.version>
         <cxf.smix.opensaml.tesb.version>5.1.4_1.tesb2</cxf.smix.opensaml.tesb.version>
         <!-- <cxf.opensaml.tesb.version-range>[4,6)</cxf.opensaml.tesb.version-range> -->
