@@ -28,12 +28,12 @@
     <parent>
         <groupId>org.apache.cxf</groupId>
         <artifactId>cxf-parent</artifactId>
-        <version>4.1.8.1</version>
+        <version>4.1.10</version>
         <relativePath>../../../parent/pom.xml</relativePath>
     </parent>
     <properties>
         <revision>${cxf-services-xkms-features.version}</revision>
-        <upstream.version>4.1.8.1</upstream.version>
+        <upstream.version>4.1.10</upstream.version>
         <cxf-services-xkms-features.version>${cxf.features.tesb.version}</cxf-services-xkms-features.version>
         <cxf.module.name>org.apache.cxf.xkms.features</cxf.module.name>
     </properties>
